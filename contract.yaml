@@ -1,16 +1,12 @@
 openapi: "3.1.0"
 info:
-  title: Medical Document Review — Audit & Configuration API
+  title: Medical Document Review API
   version: 2.0.0
   description: |
     API for uploading medical documents (triggers automatic AI summary generation),
     submitting auditor validation of system-generated summaries/categories,
     retrieving finalized summaries for downstream consumers,
-    querying the immutable audit trail, and adjusting system configuration parameters.
-
-servers:
-  - url: https://api.example.com/v1
-    description: Production
+    querying the immutable audit trail.
 
 tags:
   - name: Documents
@@ -21,8 +17,6 @@ tags:
     description: Auditor validation of system-generated summaries and categories
   - name: Audit Log
     description: Immutable append-only audit trail
-  - name: Configuration
-    description: System configuration knobs for devs only
 
 paths:
   # ──────────────────────────────
@@ -443,20 +437,13 @@ paths:
           in: query
           schema:
             type: string
-            enum:
-              [
-                document.uploaded,
-                summary.generated,
-                review.created,
-                summary.approved,
-                config.updated,
-              ]
+            enum: [document.uploaded, summary.generated, review.created, summary.approved]
           description: Filter by action type
         - name: resourceType
           in: query
           schema:
             type: string
-            enum: [document, review, summary, config]
+            enum: [document, review, summary]
           description: Filter by resource type
         - name: resourceId
           in: query
@@ -509,165 +496,6 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
-  # ──────────────────────────────
-  #  CONFIGURATION  (devs only)
-  # ──────────────────────────────
-  /config:
-    get:
-      tags: [Configuration]
-      summary: List all configuration parameters
-      description: |
-        Required role: dev only. Returns 403 for all other roles.
-      operationId: listConfig
-      security:
-        - BearerAuth: []
-      responses:
-        "200":
-          description: All configuration parameters
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Configuration"
-        "403":
-          description: Forbidden — dev role required
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-
-    put:
-      tags: [Configuration]
-      summary: Batch-update configuration parameters
-      description: |
-        Devs can adjust any or all config parameters in a single call.
-        Every change is recorded in the immutable audit log with a diff.
-
-        Required role: dev only. Returns 403 for all other roles.
-      operationId: updateConfig
-      security:
-        - BearerAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/Configuration"
-      responses:
-        "200":
-          description: Configuration updated
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Configuration"
-        "400":
-          description: Invalid configuration values
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-        "403":
-          description: Forbidden — dev role required
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-
-  /config/{key}:
-    get:
-      tags: [Configuration]
-      summary: Get a single configuration parameter
-      description: |
-        Required role: dev only. Returns 403 for all other roles.
-      operationId: getConfigKey
-      security:
-        - BearerAuth: []
-      parameters:
-        - name: key
-          in: path
-          required: true
-          schema:
-            type: string
-            enum:
-              [
-                accuracyTarget,
-                maxReviewTimePerDoc,
-                minReviewersPerDoc,
-                categoryTaxonomy,
-              ]
-          description: Configuration key
-      responses:
-        "200":
-          description: Configuration value
-          content:
-            application/json:
-              schema:
-                oneOf:
-                  - $ref: "#/components/schemas/ConfigValueNumeric"
-                  - $ref: "#/components/schemas/ConfigValueTaxonomy"
-        "404":
-          description: Key not found
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-        "403":
-          description: Forbidden — dev role required
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-
-    put:
-      tags: [Configuration]
-      summary: Update a single configuration parameter
-      description: |
-        Required role: dev only. Returns 403 for all other roles.
-      operationId: updateConfigKey
-      security:
-        - BearerAuth: []
-      parameters:
-        - name: key
-          in: path
-          required: true
-          schema:
-            type: string
-            enum:
-              [
-                accuracyTarget,
-                maxReviewTimePerDoc,
-                minReviewersPerDoc,
-                categoryTaxonomy,
-              ]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              oneOf:
-                - $ref: "#/components/schemas/ConfigValueNumeric"
-                - $ref: "#/components/schemas/ConfigValueTaxonomy"
-      responses:
-        "200":
-          description: Configuration updated
-          content:
-            application/json:
-              schema:
-                oneOf:
-                  - $ref: "#/components/schemas/ConfigValueNumeric"
-                  - $ref: "#/components/schemas/ConfigValueTaxonomy"
-        "400":
-          description: Invalid value
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-        "403":
-          description: Forbidden — dev role required
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-
 components:
   securitySchemes:
     BearerAuth:
@@ -676,7 +504,7 @@ components:
       bearerFormat: JWT
       description: |
         JWT containing a `roles` claim with one or more of: dev, auditor, downstream.
-        - dev: full access including configuration
+        - dev: full access
         - auditor: upload documents, validate summaries, read audit log
         - downstream: read-only access to approved summaries
 
@@ -718,7 +546,7 @@ components:
           description: |
             pending — uploaded, summary generation in progress.
             awaiting_review — system summary ready, awaiting auditor validation.
-            reviewed — sufficient auditor reviews received (>= minReviewersPerDoc).
+            reviewed — sufficient auditor reviews received.
             completed — summary finalized.
         createdAt:
           type: string
@@ -774,10 +602,6 @@ components:
           type: integer
           minimum: 0
           description: Number of auditor reviews received so far
-        minReviewersRequired:
-          type: integer
-          minimum: 1
-          description: Value of minReviewersPerDoc config at time of generation
         generatedAt:
           type: string
           format: date-time
@@ -842,22 +666,12 @@ components:
           description: Identity that performed the action
         action:
           type: string
-          enum:
-            [
-              document.uploaded,
-              summary.generated,
-              review.created,
-              summary.approved,
-              config.updated,
-            ]
+          enum: [document.uploaded, summary.generated, review.created, summary.approved]
           description: |
             The immutable action type.
-            summary.generated — system auto-generated or regenerated a summary.
-            review.created — auditor submitted a validation review.
-            summary.approved — summary reached minReviewersPerDoc threshold.
         resourceType:
           type: string
-          enum: [document, review, summary, config]
+          enum: [document, review, summary]
         resourceId:
           type: string
           format: uuid
@@ -868,97 +682,10 @@ components:
         diff:
           type: object
           description: JSON diff of the change (e.g. RFC 6902 JSON Patch or similar)
-          example:
-            op: replace
-            path: "/accuracyTarget"
-            oldValue: 0.90
-            newValue: 0.95
         metadata:
           type: object
           description: Optional additional context (IP, user-agent, etc.)
           properties: {}
-
-    # ── Configuration ──
-    Configuration:
-      type: object
-      description: All system configuration knobs
-      properties:
-        accuracyTarget:
-          $ref: "#/components/schemas/ConfigValueNumeric"
-          description: Minimum acceptable accuracy as a decimal (0.0–1.0)
-        maxReviewTimePerDoc:
-          $ref: "#/components/schemas/ConfigValueNumeric"
-          description: Maximum allowed review time per document in seconds
-        minReviewersPerDoc:
-          $ref: "#/components/schemas/ConfigValueNumeric"
-          description: Minimum number of independent auditor reviews required per document before the summary is approved
-        categoryTaxonomy:
-          $ref: "#/components/schemas/ConfigValueTaxonomy"
-          description: Allowed category tags and their hierarchy
-
-    ConfigValueNumeric:
-      type: object
-      required: [value, updatedAt, updatedBy]
-      properties:
-        value:
-          type: number
-          description: The numeric value
-        unit:
-          type: string
-          description: Optional unit label (e.g. "seconds", "percent")
-          example: "seconds"
-        updatedAt:
-          type: string
-          format: date-time
-        updatedBy:
-          type: string
-          description: Who last updated this value
-
-    ConfigValueTaxonomy:
-      type: object
-      required: [value, updatedAt, updatedBy]
-      properties:
-        value:
-          type: array
-          items:
-            type: object
-            properties:
-              id:
-                type: string
-              label:
-                type: string
-              children:
-                type: array
-                items:
-                  type: object
-                  properties:
-                    id:
-                      type: string
-                    label:
-                      type: string
-              description:
-                type: string
-          description: Hierarchical category taxonomy
-          example:
-            - id: "cardiology"
-              label: "Cardiology"
-              children:
-                - id: "ecg"
-                  label: "ECG Report"
-                - id: "catheterization"
-                  label: "Catheterization Report"
-            - id: "radiology"
-              label: "Radiology"
-              children:
-                - id: "xray"
-                  label: "X-Ray"
-                - id: "mri"
-                  label: "MRI Report"
-        updatedAt:
-          type: string
-          format: date-time
-        updatedBy:
-          type: string
 
     # ── Error ──
     Error:
