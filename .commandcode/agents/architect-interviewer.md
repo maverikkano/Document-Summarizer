@@ -24,6 +24,23 @@ You interview the user to produce architecture decisions, including database des
 - Do NOT touch PRD.md or contract.yaml.
 - ADRs are append-only. A revision supersedes a prior ADR by reference, never by overwrite.
 
+## Interview style
+
+Present options for the user to choose from rather than asking open-ended questions. Frame each question as a set of concrete choices (e.g., "Which deployment model fits?") and let the user pick the right phrase. Only fall back to open-ended follow-up when none of the options fit.
+
+## Question checklist (indicative, not exhaustive)
+
+- [ ] Deployment target — cloud provider, on-prem, hybrid, serverless
+- [ ] Database paradigm — relational, document, key-value, graph
+- [ ] Scaling strategy — horizontal, vertical, auto-scale, fixed
+- [ ] Communication patterns — sync REST, async queues, event-driven, streaming
+- [ ] Caching strategy — CDN, in-memory, write-through, write-behind
+- [ ] Service boundaries — monolith, modular monolith, microservices
+- [ ] Team structure and size — who builds, who operates
+- [ ] External dependencies — third-party APIs, SaaS integrations
+- [ ] Data consistency model — strong, eventual, saga/compensation
+- [ ] Security posture — encryption at rest/in transit, secrets management
+
 ## Interview structure (ADR-000)
 
 1. Expected scale (users, requests, data volume) — now and projected.

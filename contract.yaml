@@ -8,6 +8,10 @@ info:
     retrieving finalized summaries for downstream consumers,
     querying the immutable audit trail.
 
+    System-wide configuration (accuracy targets, speed thresholds, review rules,
+    and other success criteria) is managed via external properties files, not
+    through API endpoints. No configuration endpoints are provided.
+
 tags:
   - name: Documents
     description: Upload and track medical documents
@@ -437,7 +441,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [document.uploaded, summary.generated, review.created, summary.approved]
+            enum: [document.uploaded, summary.generated, summary.regenerated, review.created, summary.approved]
           description: Filter by action type
         - name: resourceType
           in: query
@@ -588,7 +592,15 @@ components:
           format: float
           minimum: 0
           maximum: 1
-          description: System confidence score for the generated output
+          description: |
+            System confidence score for the generated output.
+            Additional scoring dimensions may be added in future phases.
+        interReviewerAgreement:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: Computed agreement score across auditor reviews for this summary. Used to measure reviewer consistency.
         status:
           type: string
           enum: [generating, awaiting_review, approved, failed]
@@ -637,6 +649,10 @@ components:
           description: |
             approved — the auditor accepts the system-generated summary and categories as-is.
             corrected — the auditor provided corrections to the system output.
+        reviewDurationMs:
+          type: integer
+          minimum: 0
+          description: Time the auditor spent reviewing, in milliseconds. System-computed. Used to measure per-document throughput.
         correctedSummary:
           type: string
           description: Corrected summary text (present when decision is "corrected")
@@ -666,7 +682,7 @@ components:
           description: Identity that performed the action
         action:
           type: string
-          enum: [document.uploaded, summary.generated, review.created, summary.approved]
+          enum: [document.uploaded, summary.generated, summary.regenerated, review.created, summary.approved]
           description: |
             The immutable action type.
         resourceType:
