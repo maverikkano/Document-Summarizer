@@ -1,0 +1,985 @@
+openapi: "3.1.0"
+info:
+  title: Medical Document Review — Audit & Configuration API
+  version: 2.0.0
+  description: |
+    API for uploading medical documents (triggers automatic AI summary generation),
+    submitting auditor validation of system-generated summaries/categories,
+    retrieving finalized summaries for downstream consumers,
+    querying the immutable audit trail, and adjusting system configuration parameters.
+
+servers:
+  - url: https://api.example.com/v1
+    description: Production
+
+tags:
+  - name: Documents
+    description: Upload and track medical documents
+  - name: Summaries
+    description: System-generated summaries awaiting audit, and finalized summaries for downstream consumers
+  - name: Reviews
+    description: Auditor validation of system-generated summaries and categories
+  - name: Audit Log
+    description: Immutable append-only audit trail
+  - name: Configuration
+    description: System configuration knobs for devs only
+
+paths:
+  # ──────────────────────────────
+  #  DOCUMENTS
+  # ──────────────────────────────
+  /documents:
+    post:
+      tags: [Documents]
+      summary: Upload a medical document
+      description: |
+        Upload a medical document. Accepted content types: application/pdf, image/tiff, image/jpeg, image/png.
+        Uploading a document automatically triggers system-side summary and category generation (async).
+        Returns the document resource immediately with status "pending".
+
+        Required role: auditor or dev.
+      operationId: uploadDocument
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: The medical document file (PDF, TIFF, JPEG, PNG). Max 50 MB.
+                patientId:
+                  type: string
+                  description: Optional patient identifier.
+                  example: "PAT-0042"
+                documentType:
+                  type: string
+                  description: Optional document type label.
+                  example: "discharge_summary"
+                source:
+                  type: string
+                  description: Optional source/facility name.
+                  example: "General Hospital"
+                notes:
+                  type: string
+                  description: Optional free-text notes.
+                  example: "Urgent — second page illegible"
+      responses:
+        "201":
+          description: Document uploaded successfully — summary generation started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Document"
+        "400":
+          description: Invalid file type or missing required fields
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: File too large (max 50 MB)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: Unprocessable content (empty file, corrupt)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+      x-dependency: Internal async summarization engine
+
+  /documents/{documentId}:
+    get:
+      tags: [Documents]
+      summary: Get document details
+      operationId: getDocument
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: documentId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: The document UUID
+      responses:
+        "200":
+          description: Document details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Document"
+        "404":
+          description: Document not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ──────────────────────────────
+  #  SUMMARIES  (system-generated, then audited, then downstream)
+  # ──────────────────────────────
+  /summaries:
+    get:
+      tags: [Summaries]
+      summary: List summaries
+      description: |
+        Returns summaries. Downstream consumers (adjusters, payment systems) typically
+        filter by status=approved to get finalized output. Auditors and devs can also
+        see summaries in generating or awaiting_review status.
+
+        Required role: downstream, auditor, or dev.
+      operationId: listSummaries
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: documentId
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: Filter by document UUID
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [generating, awaiting_review, approved, failed]
+          description: Filter by summary status
+        - name: pageSize
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: Number of results per page
+        - name: pageToken
+          in: query
+          schema:
+            type: string
+          description: Opaque pagination token from a previous response
+      responses:
+        "200":
+          description: List of summaries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  summaries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Summary"
+                  nextPageToken:
+                    type: string
+                    description: Opaque token for the next page, omitted if last page
+        "400":
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /summaries/{summaryId}:
+    get:
+      tags: [Summaries]
+      summary: Get a specific summary
+      operationId: getSummary
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: summaryId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: The summary UUID
+      responses:
+        "200":
+          description: Summary details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Summary"
+        "404":
+          description: Summary not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ── Summary Regeneration (optional manual override) ──
+  /summaries/generate:
+    post:
+      tags: [Summaries]
+      summary: Request summary regeneration
+      description: |
+        Optionally request the system to re-generate a summary for a document
+        (e.g., if the original system output was clearly incorrect).
+        This is an escape hatch — generation normally starts automatically on upload.
+        Returns 202 with the summary in "generating" status; poll GET /summaries/{summaryId}
+        to observe completion.
+
+        Required role: auditor or dev.
+      operationId: regenerateSummary
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [documentId]
+              properties:
+                documentId:
+                  type: string
+                  format: uuid
+                  description: The document for which to regenerate the summary
+      responses:
+        "202":
+          description: Regeneration accepted — summary status set to generating
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Summary"
+        "400":
+          description: Invalid request body or documentId
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Document not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+      x-dependency: Internal async summarization engine
+
+  # ──────────────────────────────
+  #  REVIEWS  (auditor validation of system output)
+  # ──────────────────────────────
+  /documents/{documentId}/reviews:
+    post:
+      tags: [Reviews]
+      summary: Submit an auditor review of system-generated output
+      description: |
+        Auditors validate the system-generated summary and categories for a document.
+        They can approve the output as-is, or provide corrected values.
+        Reviews are final on creation — they cannot be edited or retracted.
+        Every creation is recorded in the immutable audit trail.
+
+        Required role: auditor or dev.
+      operationId: createReview
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: documentId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: The document UUID being reviewed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision:
+                  type: string
+                  enum: [approved, corrected]
+                  description: |
+                    approved — system summary and categories are acceptable as-is.
+                    corrected — the auditor provides corrections below.
+                  example: approved
+                correctedSummary:
+                  type: string
+                  description: Corrected summary text (required when decision is "corrected")
+                  example: "Patient admitted with chest pain. ECG normal. Troponin negative. Discharged with aspirin."
+                correctedCategories:
+                  type: array
+                  items:
+                    type: string
+                  description: Corrected category tags (optional — only if auditor disagrees)
+                  example: ["cardiology", "discharge_summary"]
+                comments:
+                  type: string
+                  description: Optional free-text comments
+                  example: "ECG finding was correct, but missing troponin result."
+      responses:
+        "201":
+          description: Review created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Review"
+        "400":
+          description: Invalid request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Document not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Document has no summary awaiting review
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    get:
+      tags: [Reviews]
+      summary: List reviews for a document
+      operationId: listReviews
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: documentId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: reviewerId
+          in: query
+          schema:
+            type: string
+          description: Filter by reviewer identity
+      responses:
+        "200":
+          description: List of reviews
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reviews:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Review"
+        "404":
+          description: Document not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /documents/{documentId}/reviews/{reviewId}:
+    get:
+      tags: [Reviews]
+      summary: Get a specific review
+      operationId: getReview
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: documentId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: reviewId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Review details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Review"
+        "404":
+          description: Review not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ──────────────────────────────
+  #  AUDIT LOG  (immutable)
+  # ──────────────────────────────
+  /audit-log:
+    get:
+      tags: [Audit Log]
+      summary: Query the immutable audit trail
+      description: |
+        Returns an append-only log of every state-changing action.
+        Entries are immutable and ordered by timestamp.
+
+        Required role: auditor or dev.
+      operationId: queryAuditLog
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: actor
+          in: query
+          schema:
+            type: string
+          description: Filter by actor identity (e.g. username or service name)
+        - name: action
+          in: query
+          schema:
+            type: string
+            enum:
+              [
+                document.uploaded,
+                summary.generated,
+                review.created,
+                summary.approved,
+                config.updated,
+              ]
+          description: Filter by action type
+        - name: resourceType
+          in: query
+          schema:
+            type: string
+            enum: [document, review, summary, config]
+          description: Filter by resource type
+        - name: resourceId
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: Filter by resource UUID
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: Start of timestamp range (inclusive)
+          example: "2026-01-01T00:00:00Z"
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: End of timestamp range (inclusive)
+        - name: pageSize
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: pageToken
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Audit log entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditLogEntry"
+                  nextPageToken:
+                    type: string
+        "400":
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ──────────────────────────────
+  #  CONFIGURATION  (devs only)
+  # ──────────────────────────────
+  /config:
+    get:
+      tags: [Configuration]
+      summary: List all configuration parameters
+      description: |
+        Required role: dev only. Returns 403 for all other roles.
+      operationId: listConfig
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: All configuration parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Configuration"
+        "403":
+          description: Forbidden — dev role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    put:
+      tags: [Configuration]
+      summary: Batch-update configuration parameters
+      description: |
+        Devs can adjust any or all config parameters in a single call.
+        Every change is recorded in the immutable audit log with a diff.
+
+        Required role: dev only. Returns 403 for all other roles.
+      operationId: updateConfig
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Configuration"
+      responses:
+        "200":
+          description: Configuration updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Configuration"
+        "400":
+          description: Invalid configuration values
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Forbidden — dev role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /config/{key}:
+    get:
+      tags: [Configuration]
+      summary: Get a single configuration parameter
+      description: |
+        Required role: dev only. Returns 403 for all other roles.
+      operationId: getConfigKey
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+            enum:
+              [
+                accuracyTarget,
+                maxReviewTimePerDoc,
+                minReviewersPerDoc,
+                categoryTaxonomy,
+              ]
+          description: Configuration key
+      responses:
+        "200":
+          description: Configuration value
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ConfigValueNumeric"
+                  - $ref: "#/components/schemas/ConfigValueTaxonomy"
+        "404":
+          description: Key not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Forbidden — dev role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    put:
+      tags: [Configuration]
+      summary: Update a single configuration parameter
+      description: |
+        Required role: dev only. Returns 403 for all other roles.
+      operationId: updateConfigKey
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+            enum:
+              [
+                accuracyTarget,
+                maxReviewTimePerDoc,
+                minReviewersPerDoc,
+                categoryTaxonomy,
+              ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/ConfigValueNumeric"
+                - $ref: "#/components/schemas/ConfigValueTaxonomy"
+      responses:
+        "200":
+          description: Configuration updated
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ConfigValueNumeric"
+                  - $ref: "#/components/schemas/ConfigValueTaxonomy"
+        "400":
+          description: Invalid value
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Forbidden — dev role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT containing a `roles` claim with one or more of: dev, auditor, downstream.
+        - dev: full access including configuration
+        - auditor: upload documents, validate summaries, read audit log
+        - downstream: read-only access to approved summaries
+
+  schemas:
+    # ── Document ──
+    Document:
+      type: object
+      required: [id, fileName, fileSize, mimeType, status, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique document identifier
+        fileName:
+          type: string
+          description: Original uploaded file name
+        fileSize:
+          type: integer
+          description: File size in bytes
+        mimeType:
+          type: string
+          description: MIME type of the uploaded file
+          example: application/pdf
+        patientId:
+          type: string
+          description: Optional patient identifier
+        documentType:
+          type: string
+          description: Optional document type label
+        source:
+          type: string
+          description: Optional source/facility name
+        notes:
+          type: string
+          description: Optional free-text notes from upload
+        status:
+          type: string
+          enum: [pending, awaiting_review, reviewed, completed]
+          description: |
+            pending — uploaded, summary generation in progress.
+            awaiting_review — system summary ready, awaiting auditor validation.
+            reviewed — sufficient auditor reviews received (>= minReviewersPerDoc).
+            completed — summary finalized.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    # ── Summary (system-generated, then audited) ──
+    Summary:
+      type: object
+      required:
+        [
+          id,
+          documentId,
+          summaryText,
+          categories,
+          confidenceScore,
+          status,
+          createdAt,
+        ]
+      properties:
+        id:
+          type: string
+          format: uuid
+        documentId:
+          type: string
+          format: uuid
+        summaryText:
+          type: string
+          description: System-generated summary text (may be corrected by auditor review)
+        categories:
+          type: array
+          items:
+            type: string
+          description: System-generated category tags (may be corrected by auditor review)
+        confidenceScore:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: System confidence score for the generated output
+        status:
+          type: string
+          enum: [generating, awaiting_review, approved, failed]
+          description: |
+            generating — system is producing the initial summary.
+            awaiting_review — summary ready, one or more auditor reviews needed.
+            approved — sufficient auditor approvals received; summary is finalized.
+            failed — system generation encountered an error.
+          example: approved
+        reviewCount:
+          type: integer
+          minimum: 0
+          description: Number of auditor reviews received so far
+        minReviewersRequired:
+          type: integer
+          minimum: 1
+          description: Value of minReviewersPerDoc config at time of generation
+        generatedAt:
+          type: string
+          format: date-time
+          description: When the system finished generating
+        approvedAt:
+          type: string
+          format: date-time
+          description: When the summary was finalized (after sufficient reviews)
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    # ── Review (auditor validation of system output) ──
+    Review:
+      type: object
+      required: [id, documentId, reviewerId, decision, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        documentId:
+          type: string
+          format: uuid
+        reviewerId:
+          type: string
+          description: Identity of the reviewing auditor
+        decision:
+          type: string
+          enum: [approved, corrected]
+          description: |
+            approved — the auditor accepts the system-generated summary and categories as-is.
+            corrected — the auditor provided corrections to the system output.
+        correctedSummary:
+          type: string
+          description: Corrected summary text (present when decision is "corrected")
+        correctedCategories:
+          type: array
+          items:
+            type: string
+          description: Corrected category tags (optional, present when auditor disagrees with categories)
+        comments:
+          type: string
+          description: Optional auditor comments
+        createdAt:
+          type: string
+          format: date-time
+          description: When the review was submitted (immutable creation timestamp)
+
+    # ── Audit Log ──
+    AuditLogEntry:
+      type: object
+      required: [id, actor, action, resourceType, resourceId, timestamp, diff]
+      properties:
+        id:
+          type: string
+          format: uuid
+        actor:
+          type: string
+          description: Identity that performed the action
+        action:
+          type: string
+          enum:
+            [
+              document.uploaded,
+              summary.generated,
+              review.created,
+              summary.approved,
+              config.updated,
+            ]
+          description: |
+            The immutable action type.
+            summary.generated — system auto-generated or regenerated a summary.
+            review.created — auditor submitted a validation review.
+            summary.approved — summary reached minReviewersPerDoc threshold.
+        resourceType:
+          type: string
+          enum: [document, review, summary, config]
+        resourceId:
+          type: string
+          format: uuid
+        timestamp:
+          type: string
+          format: date-time
+          description: When the action occurred (immutable)
+        diff:
+          type: object
+          description: JSON diff of the change (e.g. RFC 6902 JSON Patch or similar)
+          example:
+            op: replace
+            path: "/accuracyTarget"
+            oldValue: 0.90
+            newValue: 0.95
+        metadata:
+          type: object
+          description: Optional additional context (IP, user-agent, etc.)
+          properties: {}
+
+    # ── Configuration ──
+    Configuration:
+      type: object
+      description: All system configuration knobs
+      properties:
+        accuracyTarget:
+          $ref: "#/components/schemas/ConfigValueNumeric"
+          description: Minimum acceptable accuracy as a decimal (0.0–1.0)
+        maxReviewTimePerDoc:
+          $ref: "#/components/schemas/ConfigValueNumeric"
+          description: Maximum allowed review time per document in seconds
+        minReviewersPerDoc:
+          $ref: "#/components/schemas/ConfigValueNumeric"
+          description: Minimum number of independent auditor reviews required per document before the summary is approved
+        categoryTaxonomy:
+          $ref: "#/components/schemas/ConfigValueTaxonomy"
+          description: Allowed category tags and their hierarchy
+
+    ConfigValueNumeric:
+      type: object
+      required: [value, updatedAt, updatedBy]
+      properties:
+        value:
+          type: number
+          description: The numeric value
+        unit:
+          type: string
+          description: Optional unit label (e.g. "seconds", "percent")
+          example: "seconds"
+        updatedAt:
+          type: string
+          format: date-time
+        updatedBy:
+          type: string
+          description: Who last updated this value
+
+    ConfigValueTaxonomy:
+      type: object
+      required: [value, updatedAt, updatedBy]
+      properties:
+        value:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              label:
+                type: string
+              children:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    label:
+                      type: string
+              description:
+                type: string
+          description: Hierarchical category taxonomy
+          example:
+            - id: "cardiology"
+              label: "Cardiology"
+              children:
+                - id: "ecg"
+                  label: "ECG Report"
+                - id: "catheterization"
+                  label: "Catheterization Report"
+            - id: "radiology"
+              label: "Radiology"
+              children:
+                - id: "xray"
+                  label: "X-Ray"
+                - id: "mri"
+                  label: "MRI Report"
+        updatedAt:
+          type: string
+          format: date-time
+        updatedBy:
+          type: string
+
+    # ── Error ──
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Machine-readable error code
+          example: INVALID_FILE_TYPE
+        message:
+          type: string
+          description: Human-readable error description
+          example: "File type application/exe is not supported. Accepted types: PDF, TIFF, JPEG, PNG."
+        details:
+          type: array
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              reason:
+                type: string
+          description: Optional field-level error details
